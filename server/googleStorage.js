@@ -9,6 +9,27 @@
 const APPS_SCRIPT_URL = process.env.GOOGLE_APPS_SCRIPT_URL || '';
 const APPS_SCRIPT_SECRET = process.env.GOOGLE_APPS_SCRIPT_SECRET || '';
 
+// ---------------------------------------------------------------------------
+// Caché de miembros KoTZ
+// ---------------------------------------------------------------------------
+// Google Sheets + Apps Script funciona bien como fuente de verdad, pero no es
+// ideal para consultar members en cada login o cada visita al panel de usuario.
+// Esta caché mantiene la pestaña members en memoria durante unos minutos para
+// que la vinculación Discord -> miembro sea rápida y no falle por lentitud de
+// Apps Script. Si un usuario no aparece en caché, se fuerza una recarga antes
+// de decir que no está vinculado.
+const MEMBERS_CACHE_TTL_MS = Math.max(
+  30_000,
+  Number(process.env.KOTZ_MEMBERS_CACHE_TTL_MS || 5 * 60 * 1000)
+);
+
+let membersCache = {
+  items: [],
+  loadedAt: 0,
+  loadingPromise: null,
+  lastError: null
+};
+
 function configured(){
   return Boolean(APPS_SCRIPT_URL && APPS_SCRIPT_SECRET);
 }
@@ -153,9 +174,108 @@ function normalizeMember(m){
   };
 }
 
-async function listMembers(){
+function normalizeLookupValue(value){
+  return String(value || '')
+    .trim()
+    .replace(/^<@!?/, '')
+    .replace(/>$/, '')
+    .replace(/^@/, '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function memberSearchKeys(member = {}){
+  return [
+    member.discordId,
+    member.discordUsername,
+    member.discord,
+    member.name,
+    member.rpName
+  ].map(normalizeLookupValue).filter(Boolean);
+}
+
+function discordUserSearchKeys(user = {}){
+  return [
+    user.id,
+    user.username,
+    user.displayName,
+    user.globalName,
+    user.global_name
+  ].map(normalizeLookupValue).filter(Boolean);
+}
+
+function findMemberInList(members = [], user = {}){
+  const discordId = String(user?.id || '').trim();
+  if (discordId) {
+    const byId = members.find(m => String(m.discordId || '').trim() === discordId);
+    if (byId) return byId;
+  }
+
+  const userKeys = new Set(discordUserSearchKeys(user));
+  if (!userKeys.size) return null;
+
+  return members.find(member => memberSearchKeys(member).some(key => userKeys.has(key))) || null;
+}
+
+async function fetchMembersFromAppsScript(){
   const data = await appsScriptGet('listMembers');
   return (data.members || []).map(normalizeMember);
+}
+
+async function refreshMembersCache({ force = false, allowStaleOnRefresh = false } = {}){
+  if (!configured()) return [];
+
+  const now = Date.now();
+  const isFresh = membersCache.loadedAt && (now - membersCache.loadedAt < MEMBERS_CACHE_TTL_MS);
+  if (!force && isFresh) return membersCache.items;
+
+  if (!force && allowStaleOnRefresh && membersCache.items.length) {
+    if (!membersCache.loadingPromise) {
+      membersCache.loadingPromise = fetchMembersFromAppsScript()
+        .then(items => {
+          membersCache.items = items;
+          membersCache.loadedAt = Date.now();
+          membersCache.lastError = null;
+          return items;
+        })
+        .catch(err => {
+          membersCache.lastError = err;
+          return membersCache.items;
+        })
+        .finally(() => {
+          membersCache.loadingPromise = null;
+        });
+    }
+    return membersCache.items;
+  }
+
+  if (membersCache.loadingPromise) return membersCache.loadingPromise;
+
+  membersCache.loadingPromise = fetchMembersFromAppsScript()
+    .then(items => {
+      membersCache.items = items;
+      membersCache.loadedAt = Date.now();
+      membersCache.lastError = null;
+      return items;
+    })
+    .catch(err => {
+      membersCache.lastError = err;
+      // Si Google/Apps Script falla pero tenemos datos anteriores, mantenerlos.
+      // Es mejor enseñar una caché antigua que bloquear a todos los usuarios.
+      if (membersCache.items.length) return membersCache.items;
+      throw err;
+    })
+    .finally(() => {
+      membersCache.loadingPromise = null;
+    });
+
+  return membersCache.loadingPromise;
+}
+
+async function listMembers(){
+  return refreshMembersCache();
 }
 
 async function updateMember(id, patch = {}, user){
@@ -164,19 +284,49 @@ async function updateMember(id, patch = {}, user){
     patch,
     reviewedBy: user?.displayName || user?.globalName || user?.username || ''
   });
-  return normalizeMember(data.member || {});
+
+  const member = normalizeMember(data.member || {});
+  if (member?.id) {
+    const idx = membersCache.items.findIndex(m => String(m.id) === String(member.id));
+    if (idx >= 0) membersCache.items[idx] = member;
+    else membersCache.items.unshift(member);
+    membersCache.loadedAt = Date.now();
+  } else {
+    refreshMembersCache({ force:true }).catch(() => {});
+  }
+  return member;
 }
 
 async function getMemberForDiscordUser(user){
-  const members = await listMembers();
-  const discordId = String(user?.id || '');
-  const username = String(user?.username || '').toLowerCase();
-  const displayName = String(user?.displayName || user?.globalName || '').toLowerCase();
-  return members.find(m => String(m.discordId || '') === discordId)
-    || members.find(m => String(m.discordUsername || '').toLowerCase() === username)
-    || members.find(m => String(m.discord || '').replace(/^@/, '').toLowerCase() === username)
-    || members.find(m => String(m.name || '').toLowerCase() === displayName)
-    || null;
+  // 1) Intento rápido con la caché actual. Si está fresca, responde sin tocar Google.
+  let members = await refreshMembersCache({ allowStaleOnRefresh:true });
+  let member = findMemberInList(members, user);
+  if (member) return member;
+
+  // 2) Si no aparece, forzar recarga completa antes de decir "no vinculado".
+  // Esto cubre casos donde acabas de añadir un miembro en Sheets.
+  members = await refreshMembersCache({ force:true });
+  member = findMemberInList(members, user);
+  return member || null;
+}
+
+function getMembersCacheStatus(){
+  return {
+    enabled: configured(),
+    ttlMs: MEMBERS_CACHE_TTL_MS,
+    size: membersCache.items.length,
+    loadedAt: membersCache.loadedAt ? new Date(membersCache.loadedAt).toISOString() : null,
+    ageMs: membersCache.loadedAt ? Date.now() - membersCache.loadedAt : null,
+    loading: Boolean(membersCache.loadingPromise),
+    lastError: membersCache.lastError ? String(membersCache.lastError?.message || membersCache.lastError) : null
+  };
+}
+
+function clearMembersCache(){
+  membersCache.items = [];
+  membersCache.loadedAt = 0;
+  membersCache.lastError = null;
+  membersCache.loadingPromise = null;
 }
 
 async function listDues(){
@@ -457,6 +607,9 @@ module.exports = {
   listMembers,
   updateMember,
   getMemberForDiscordUser,
+  refreshMembersCache,
+  getMembersCacheStatus,
+  clearMembersCache,
   listDues,
   appendDue,
   updateDueStatus,

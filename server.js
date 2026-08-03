@@ -463,15 +463,58 @@ app.get('/api/storage/status', async (req, res) => {
   }
 });
 
+// Mantiene la lista de miembros caliente en Render para que /api/members/me
+// no dependa de llamar a Google Sheets en cada visita. Esto reduce mucho los
+// falsos "Discord no vinculado" cuando Apps Script tarda.
+function warmMembersCache(){
+  if (!googleStorage.configured() || typeof googleStorage.refreshMembersCache !== 'function') return;
+  googleStorage.refreshMembersCache({ force:true })
+    .then(members => console.log(`[KoTZ] Caché members actualizada: ${members.length} miembros.`))
+    .catch(err => console.error('[KoTZ] No se pudo actualizar caché members:', err?.message || err));
+}
+
+const MEMBERS_CACHE_REFRESH_MS = Math.max(
+  60_000,
+  Number(process.env.KOTZ_MEMBERS_CACHE_REFRESH_MS || 4 * 60 * 1000)
+);
+setTimeout(warmMembersCache, 1500);
+const membersCacheInterval = setInterval(warmMembersCache, MEMBERS_CACHE_REFRESH_MS);
+if (typeof membersCacheInterval.unref === 'function') membersCacheInterval.unref();
 
 app.get('/api/members', requireAdmin, async (req, res) => {
   try {
     if (!googleStorage.configured()) return res.json({ members: [], storage:'disabled' });
+    if (req.query.refresh === '1' && typeof googleStorage.refreshMembersCache === 'function') {
+      await googleStorage.refreshMembersCache({ force:true });
+    }
     const members = await googleStorage.listMembers();
-    return res.json({ ok:true, members, storage:'google' });
+    return res.json({
+      ok:true,
+      members,
+      storage:'google-cache',
+      cache: typeof googleStorage.getMembersCacheStatus === 'function' ? googleStorage.getMembersCacheStatus() : null
+    });
   } catch(err){
     console.error('[KoTZ] Error leyendo miembros:', '\n', err?.stack || err?.message || err);
-    return res.status(502).json({ ok:false, error: googleStorage.friendlyGoogleError(err), storage:'google' });
+    return res.status(502).json({ ok:false, error: googleStorage.friendlyGoogleError(err), storage:'google-cache' });
+  }
+});
+
+app.post('/api/members/cache/refresh', requireAdmin, async (req, res) => {
+  try {
+    if (!googleStorage.configured()) return res.json({ ok:false, storage:'disabled' });
+    const members = typeof googleStorage.refreshMembersCache === 'function'
+      ? await googleStorage.refreshMembersCache({ force:true })
+      : await googleStorage.listMembers();
+    return res.json({
+      ok:true,
+      membersCount: members.length,
+      storage:'google-cache',
+      cache: typeof googleStorage.getMembersCacheStatus === 'function' ? googleStorage.getMembersCacheStatus() : null
+    });
+  } catch(err){
+    console.error('[KoTZ] Error refrescando caché de miembros:', '\n', err?.stack || err?.message || err);
+    return res.status(502).json({ ok:false, error: googleStorage.friendlyGoogleError(err), storage:'google-cache' });
   }
 });
 
@@ -479,10 +522,15 @@ app.get('/api/members/me', requireUserOrAdmin, async (req, res) => {
   try {
     if (!googleStorage.configured()) return res.json({ ok:true, member:null, storage:'disabled' });
     const member = await googleStorage.getMemberForDiscordUser(req.session.user);
-    return res.json({ ok:true, member, storage:'google' });
+    return res.json({
+      ok:true,
+      member,
+      storage:'google-cache',
+      cache: typeof googleStorage.getMembersCacheStatus === 'function' ? googleStorage.getMembersCacheStatus() : null
+    });
   } catch(err){
     console.error('[KoTZ] Error buscando miembro por Discord:', req.session.user?.username, '\n', err?.stack || err?.message || err);
-    return res.status(502).json({ ok:false, error: googleStorage.friendlyGoogleError(err), storage:'google' });
+    return res.status(502).json({ ok:false, error: googleStorage.friendlyGoogleError(err), storage:'google-cache' });
   }
 });
 

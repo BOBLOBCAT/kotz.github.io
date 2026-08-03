@@ -1,45 +1,41 @@
-# KoTZ — Fenix ESP + rankings actualizados
+# KoTZ — Fix caché de miembros
 
-Parche generado para añadir Fenix ESP como alianza oficial y actualizar rankings/contadores.
+Este parche NO cambia toda la base de datos. Mantiene Google Sheets / Apps Script como fuente de verdad, pero añade una caché de la pestaña `members` dentro del servidor Render.
 
-## Cambios
+## Qué soluciona
 
-- Añadida alianza: Fenix ESP.
-- Emoji Discord: 🐦‍🔥.
-- Colores Fenix: negro / rojo-naranja / fuego.
-- Acuerdo: eventos, protección y ayuda entre ambas bandas.
-- Alianzas activas: 13.
-- Rankings actualizados:
-  - The NATO: #8
-  - KAOs: #10
-  - Fenix ESP: #14
-  - KoTZ: #15 operativo
-  - Fallen Angels: #21
-  - Redut: #23
-- Homepage actualizada de 12 a 13 alianzas.
-- Estadísticas actualizadas de 12 a 13 alianzas.
+- `/api/members/me` deja de depender de Google Sheets en cada visita.
+- Reduce retrasos y falsos avisos de "Discord no vinculado" cuando Apps Script tarda.
+- Busca primero por `discordId`, luego por username/displayName normalizados.
+- Si un usuario no aparece en caché, fuerza una recarga completa antes de decir que no está vinculado.
+- Si Google/Apps Script falla, usa la última caché válida en vez de bloquear a todos.
+- Render precalienta la caché al arrancar y la refresca cada 4 minutos.
 
-## Archivos incluidos
+## Archivos cambiados
 
-- server.js
-- js/site.js
-- js/data.js
-- assets/styles.css
+- `server.js`
+- `server/googleStorage.js`
 
-## Subida
+## Variables opcionales
 
-```powershell
-cd C:\Users\boblo\Downloads\kotz-web
-git add -A
-git status
-git commit -m "Anadir Fenix y actualizar rankings"
-git push
-```
+No hace falta añadir nada, pero puedes ajustar estos tiempos en Render si quieres:
 
-Si GitHub rechaza:
+- `KOTZ_MEMBERS_CACHE_TTL_MS` — duración de caché fresca. Por defecto: 5 minutos.
+- `KOTZ_MEMBERS_CACHE_REFRESH_MS` — refresco automático. Por defecto: 4 minutos.
 
-```powershell
-git push origin main --force
-```
+## Comprobación rápida tras desplegar
 
-Render: Manual Deploy → Deploy latest commit.
+Como Alto Mando, abre:
+
+`https://kotz-web.onrender.com/api/members?refresh=1`
+
+Debería responder con:
+
+- `storage: "google-cache"`
+- `cache.size` con el número de miembros cargados
+- `cache.loadedAt` con fecha/hora de actualización
+
+Luego prueba con un usuario en:
+
+`https://kotz-web.onrender.com/api/members/me`
+
